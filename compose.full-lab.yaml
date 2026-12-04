@@ -39,6 +39,7 @@ services:
       PORT: "8080"
       LOG_DIR: /data
       CAPTURE_MODE: metadata
+      WEB_DECOYS: "1"
       REQUESTS_PER_MINUTE: "120"
     # A separate host-facing bridge permits loopback port publishing; test-agent and collector remain internal only.
     networks: [lab_private, lab_frontend]

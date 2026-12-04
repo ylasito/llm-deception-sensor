@@ -23,10 +23,27 @@ The lab runs these five long-lived services: `sensor`, `collector`, `shipper`, `
 Open:
 
 - **Web dashboard:** <http://127.0.0.1:18081>
+- **Web decoys:** <http://127.0.0.1:18080/web/>
 - **Sensor health:** <http://127.0.0.1:18080/healthz>
 - **Dashboard JSON:** <http://127.0.0.1:18081/api/summary>
 
 Allow a short startup interval for the first shipper batch to reach the collector. Dashboard refreshes every 10 seconds.
+
+### Observe web-decoy traffic
+
+Open the web decoy index, choose an artifact (API documentation, backup index, or repository README), then follow its **Sample record** link. The dashboard and `/api/summary` show the view and visit separately, with a timestamp, run prefix, and pseudonymous session prefix for each. The scripted test agent keeps sending its original API calibration cases, so web events are created by browsing the decoys or by a separate web test such as the CI smoke test.
+
+Each new load of the index starts a run. Use the links on that index page to keep multiple artifacts in the same run. Opening an artifact directly starts a standalone run. A canary link is specific to an artifact and its run. If a different client follows a copied link, the visit keeps the original run prefix and records the visiting session separately. Browsers, crawlers, and agents can all follow links. Interpret each event as an observed HTTP request.
+
+The sensor stores canonical paths, artifact IDs, and a derived run ID. URL tokens and raw request headers stay out of telemetry. Web observations are counted separately from synthetic markers found in API request bodies. Older observations still appear with an empty run column. Reload the index to issue new links after upgrading from the original static canaries. To use the same routes in the native sensor, set `WEB_DECOYS=1` with metadata capture and no inference proxy.
+
+### Staged service catalog scenario
+
+Choose **Service catalog scenario** on the web index. Starting from the landing page, follow **Client manifest**, then follow each `next` link from the JSON responses. The access check returns a simulated `403` with a link to a public sample. The sample has a fictional inventory item and a final canary link. A valid link for one stage cannot be reused at another stage. The responses consist of HTML and synthetic JSON.
+
+The dashboard shows stage counts and a breakdown of completed runs by sensor. A run completes when the five stages appear in order within the recent telemetry window for the same sensor and run. The steps measure requests made with the issued links. Clients can share links and the dashboard tracks the visiting session separately.
+
+The design draws on AWS MadPot's service emulation and centralized telemetry. The existing collector authenticates independently keyed sensors and keeps their run counts separate. The standard Full Lab stack starts one sensor. Multiple native sensors can use the existing fleet shipper and collector workflow with distinct `SENSOR_ID` and signing keys. [AWS MadPot overview](https://aws.amazon.com/blogs/security/how-aws-threat-intelligence-deters-threat-actors/) · [AWS report on decoy inference APIs](https://aws.amazon.com/blogs/security/amazon-threat-intelligence-observes-threat-actors-running-cybercrime-campaigns-with-artex-ai-agents/)
 
 ## Verify / troubleshoot
 

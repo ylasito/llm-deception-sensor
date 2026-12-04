@@ -9,6 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY src /app/src
 RUN addgroup -S sensor && adduser -S -G sensor -u 10001 sensor \
+    && chmod -R a+rX /app/src \
     && mkdir -p /data /fleet && chown sensor:sensor /data /fleet
 USER sensor
 EXPOSE 8080

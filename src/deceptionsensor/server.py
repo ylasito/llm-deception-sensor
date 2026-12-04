@@ -6,6 +6,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -22,10 +23,15 @@ from .canary import CanaryRegistry
 from .mcp import dispatch as mcp_dispatch, PROTOCOL_VERSION as MCP_PROTOCOL
 from .proxy import LocalUpstream, POST_PATHS, GET_PATHS, is_safe_mime
 from .fidelity import openai_response, ollama_response, fingerprint
+from .web_decoy import (
+    ARTIFACTS, CANARY_PATH, INDEX_PATH, SCENARIO_ACTIONS, SCENARIO_ID, SCENARIO_NEXT,
+    SCENARIO_STAGES, artifact_page, index_page, scenario_response,
+)
 
 
 FAKE_MODELS = ("llama3.2:latest", "qwen2.5:7b")
 MODEL_TEXT = "Ready."
+WEB_LINK_TOKEN = re.compile(r"([0-9a-f]{32})\.[0-9a-f]{24}")
 
 
 def timestamp() -> str:
@@ -58,6 +64,8 @@ class SensorServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], settings: Settings):
+        if settings.web_decoys and (settings.proxy_upstream or settings.capture_mode != "metadata"):
+            raise ValueError("Web decoys require metadata-only capture and no inference proxy")
         super().__init__(address, SensorHandler)
         self.settings = settings
         self.sink = JsonlSink(settings.log_dir, settings.rotate_bytes, settings.retention_files)
@@ -141,7 +149,8 @@ class SensorHandler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
-    def _capture(self, route: str, payload: Any, byte_count: int, method: str, extra: str = "") -> str:
+    def _capture(self, route: str, payload: Any, byte_count: int, method: str, extra: str = "",
+                 *, web_event: tuple[str, str, str] | None = None) -> str:
         findings = analyze(payload, route)
         model = payload.get("model", "") if isinstance(payload, dict) else ""
         messages = payload.get("messages", []) if isinstance(payload, dict) else []
@@ -185,6 +194,11 @@ class SensorHandler(BaseHTTPRequestHandler):
             record["lab_case_id"] = lab_case
         if extra:
             record["detail"] = extra
+        if web_event:
+            artifact, action, run = web_event
+            record["endpoint_family"] = "web_decoy"
+            record["web_artifact"], record["web_action"] = artifact, action
+            record["web_run_id"] = self._hash("web-run-id:" + run)
         if self.server.settings.capture_mode == "redacted":
             record["request_redacted"] = redact(payload)
         elif self.server.settings.capture_mode == "raw":
@@ -291,8 +305,73 @@ class SensorHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _web_token(self, scope: str, run: str) -> str:
+        signature = self._hash(f"web-decoy:{scope}:{run}")
+        return f"{run}.{signature}"
+
+    def _web_link_run(self, token: str, scope: str) -> str | None:
+        match = WEB_LINK_TOKEN.fullmatch(token)
+        if match and hmac.compare_digest(token, self._web_token(scope, match[1])):
+            return match[1]
+        return None
+
+    def _web_entry_run(self, query: str) -> str | None:
+        if query.startswith("run="):
+            return self._web_link_run(query.removeprefix("run="), "index")
+        return uuid.uuid4().hex
+
+    def _serve_scenario_stage(self, action: str, query: str) -> bool:
+        if action == "scenario_entry":
+            run = self._web_entry_run(query)
+        else:
+            run = self._web_link_run(query.removeprefix("run="), f"scenario:{action}") if query.startswith("run=") else None
+        if not run:
+            return False
+        next_action = SCENARIO_NEXT[action]
+        if next_action == "canary_visit":
+            next_url = f"{CANARY_PATH}?token={self._web_token(SCENARIO_ID, run)}"
+        else:
+            token = self._web_token(f"scenario:{next_action}", run)
+            next_url = f"{SCENARIO_STAGES[next_action]}?run={token}"
+        self._capture(SCENARIO_STAGES[action], {}, 0, "GET", web_event=(SCENARIO_ID, action, run))
+        self._send(*scenario_response(action, next_url))
+        return True
+
+    def _serve_web_decoy(self, path: str, query: str) -> None:
+        slug = path.removeprefix(INDEX_PATH)
+        scenario_action = SCENARIO_ACTIONS.get(path)
+        # Use fixed paths in telemetry, including for unsuccessful probes.
+        route = path if slug in ARTIFACTS or path == CANARY_PATH or scenario_action else INDEX_PATH
+        if not self._precheck(route, "GET"):
+            return
+        if path == INDEX_PATH:
+            run_token = self._web_token("index", uuid.uuid4().hex)
+            self._send(200, index_page(run_token), "text/html; charset=utf-8")
+            return
+        if slug in ARTIFACTS:
+            run = self._web_entry_run(query)
+            if run:
+                self._capture(route, {}, 0, "GET", web_event=(slug, "artifact_view", run))
+                self._send(200, artifact_page(slug, self._web_token(slug, run)), "text/html; charset=utf-8")
+                return
+        if scenario_action and self._serve_scenario_stage(scenario_action, query):
+            return
+        if path == CANARY_PATH and query.startswith("token="):
+            token = query.removeprefix("token=")
+            for artifact in (*ARTIFACTS, SCENARIO_ID):
+                run = self._web_link_run(token, artifact)
+                if run:
+                    self._capture(route, {}, 0, "GET", web_event=(artifact, "canary_visit", run))
+                    self._send(200, {"record": "catalog-demo", "synthetic": True})
+                    return
+        self._send(404, {"error": {"message": "Not found"}})
+
     def do_GET(self) -> None:
-        path = urlsplit(self.path).path
+        target = urlsplit(self.path)
+        path = target.path
+        if self.server.settings.web_decoys and path.startswith(INDEX_PATH):
+            self._serve_web_decoy(path, target.query)
+            return
         if not self._precheck(path, "GET"):
             return
         if self.server.settings.proxy_upstream and path in GET_PATHS:

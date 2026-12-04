@@ -6,9 +6,8 @@ The lab bootstrap is intended for an operator-owned Docker environment only.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import json
@@ -21,12 +20,17 @@ import time
 import uuid
 
 from .canary import CanaryRegistry
+from .collector import HASH_ID, SENSOR_PATTERN
 from .config import Settings
+from .full_lab_dashboard import render_html
 from .lab import init_lab
 from .server import serve
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, SCENARIO_ID, SCENARIO_STAGES
 
 LAB_USER_ID = 10001
 SENSOR_ID = "local-sensor"
+RECENT_EVENT_LIMIT = 2000
+RECENT_WEB_EVENT_LIMIT = 12
 
 
 def _private_file(path: Path, content: str) -> None:
@@ -151,21 +155,30 @@ def agent_loop(registry: Path, interval: int = 45) -> None:
         time.sleep(interval)
 
 
-def summary(db_path: Path, limit: int = 2000) -> dict:
-    """Read a bounded, metadata-only view of collector SQLite without writes."""
+def summary(db_path: Path, limit: int = RECENT_EVENT_LIMIT, *, event_filter: str = "all") -> dict:
+    """Read bounded collector metadata and apply the event filter only to the web timeline."""
+    web_scenario = {"stage_counts": dict.fromkeys(SCENARIO_STAGES, 0), "completed_runs": 0, "by_sensor": {}}
     result: dict = {"status": "waiting_for_collector", "total_events": 0, "recent_events": 0,
                     "recent_sessions": 0, "synthetic_exposure_events": 0,
+                    "web_artifact_views": 0, "web_canary_visits": 0,
+                    "web_by_artifact": {}, "recent_web_events": [], "recent_web_runs": 0,
+                    "web_scenario": web_scenario,
                     "by_route": {}, "by_sensor": {}, "by_severity": {}, "last_event_at": None}
     if not db_path.is_file():
         return result
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     with sqlite3.connect(uri, uri=True, timeout=3) as db:
         total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        records = db.execute("SELECT payload FROM events ORDER BY row_id DESC LIMIT ?", (limit,)).fetchall()
+        records = db.execute("SELECT payload FROM events ORDER BY row_id DESC LIMIT ?",
+                             (min(max(limit, 0), RECENT_EVENT_LIMIT),)).fetchall()
     routes: Counter[str] = Counter()
     sensors: Counter[str] = Counter()
     severity: Counter[str] = Counter()
     sessions: set[tuple[str, str]] = set()
+    web_by_artifact: dict[str, dict[str, int]] = {}
+    web_events: list[dict[str, str]] = []
+    web_runs: set[str] = set()
+    scenario_runs: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
     hits = 0
     last_ts = None
     for (item,) in records:
@@ -177,8 +190,6 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
             last_ts = event.get("ts") if isinstance(event.get("ts"), str) else None
         if event.get("event_kind") != "request":
             continue
-        route = event.get("route", "/other")
-        routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
         sensor = event.get("sensor_id", "unknown")
         sensors[sensor if sensor == SENSOR_ID else "other"] += 1
         level = event.get("severity", "informational")
@@ -186,52 +197,74 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
         sid = event.get("session_id", "")
         if isinstance(sid, str) and sid:
             sessions.add((sensor, sid))
-        hits += bool(event.get("canary_hits"))
+        if event.get("endpoint_family") == "web_decoy":
+            artifact, action = event.get("web_artifact"), event.get("web_action")
+            run_id = event.get("web_run_id")
+            valid_run_id = isinstance(run_id, str) and HASH_ID.fullmatch(run_id)
+            ts = event.get("ts")
+            if artifact == SCENARIO_ID:
+                if (not isinstance(action, str) or action not in SCENARIO_STAGES or not valid_run_id
+                        or not isinstance(ts, str) or not isinstance(sensor, str) or not SENSOR_PATTERN.fullmatch(sensor)):
+                    continue
+                route = SCENARIO_STAGES[action]
+                if event.get("method") != "GET" or event.get("route") != route:
+                    continue
+                web_scenario["stage_counts"][action] += 1
+                scenario_runs[sensor, run_id].append((ts, action))
+            elif isinstance(artifact, str) and artifact in ARTIFACTS and action in ("artifact_view", "canary_visit"):
+                counts = web_by_artifact.setdefault(artifact, {"artifact_views": 0, "canary_visits": 0})
+                if action == "canary_visit":
+                    counts["canary_visits"] += 1
+                    route = CANARY_PATH
+                else:
+                    counts["artifact_views"] += 1
+                    route = f"{INDEX_PATH}{artifact}"
+                if valid_run_id:
+                    web_runs.add(run_id)
+            else:
+                continue
+            routes[route] += 1
+            if isinstance(ts, str) and isinstance(sid, str) and HASH_ID.fullmatch(sid):
+                observation = {"ts": ts, "web_artifact": artifact, "web_action": action,
+                               "session_id_prefix": sid[:12]}
+                if isinstance(sensor, str) and SENSOR_PATTERN.fullmatch(sensor):
+                    observation["sensor_id"] = sensor
+                if valid_run_id:
+                    observation["web_run_id_prefix"] = run_id[:12]
+                web_events.append(observation)
+        else:
+            route = event.get("route", "/other")
+            routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
+            hits += bool(event.get("canary_hits"))
+    for (sensor, _), observations in scenario_runs.items():
+        sensor_counts = web_scenario["by_sensor"].setdefault(sensor, {"runs": 0, "completed_runs": 0})
+        sensor_counts["runs"] += 1
+        stages = iter(SCENARIO_STAGES)
+        expected = next(stages)
+        # Start with insertion order so equal timestamps keep their collector row order.
+        for _, action in sorted(reversed(observations), key=lambda observation: observation[0]):
+            if action == expected:
+                expected = next(stages, None)
+                if expected is None:
+                    sensor_counts["completed_runs"] += 1
+                    web_scenario["completed_runs"] += 1
+                    break
+    if event_filter == "scenario":
+        web_events = [event for event in web_events if event["web_artifact"] == SCENARIO_ID]
+    elif event_filter == "canary":
+        web_events = [event for event in web_events if event["web_action"] == "canary_visit"]
+    recent_web_events = sorted(reversed(web_events), key=lambda event: event["ts"])[-RECENT_WEB_EVENT_LIMIT:]
     result.update({"status": "ok", "total_events": total, "recent_events": len(records),
                    "recent_sessions": len(sessions), "synthetic_exposure_events": hits,
+                   "web_artifact_views": sum(counts["artifact_views"] for counts in web_by_artifact.values()),
+                   "web_canary_visits": sum(counts["canary_visits"] for counts in web_by_artifact.values()),
+                   "web_by_artifact": web_by_artifact,
+                   "recent_web_events": recent_web_events,
+                   "recent_web_runs": len(web_runs),
                    "by_route": dict(routes), "by_sensor": dict(sensors), "by_severity": dict(severity),
                    "last_event_at": last_ts,
                    "interpretation": "Synthetic context intentionally sent by calibration agent; not proof of compromise."})
     return result
-
-
-def _list_rows(items: dict) -> str:
-    if not items:
-        return "<tr><td colspan='2'>No observed requests yet</td></tr>"
-    return "".join(f"<tr><td>{escape(str(k))}</td><td class='num'>{int(v)}</td></tr>"
-                   for k, v in sorted(items.items(), key=lambda x: (-x[1], x[0])))
-
-
-def render_html(data: dict) -> str:
-    def num(key: str) -> str:
-        return str(int(data.get(key, 0)))
-    routes = _list_rows(data.get("by_route", {}))
-    levels = _list_rows(data.get("by_severity", {}))
-    stamp = escape(str(data.get("last_event_at") or "No events yet"))
-    state = escape(str(data.get("status", "unknown")))
-    return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'>
-<meta name='viewport' content='width=device-width, initial-scale=1'>
-<meta http-equiv='refresh' content='10'><title>LLM Deception — Local Full Lab</title>
-<style>body{{font:15px system-ui,sans-serif;background:#0b1220;color:#f0f4fa;margin:0;padding:32px}}
-main{{max-width:1060px;margin:auto}}h1{{font-size:27px}}p{{color:#b0bfd3;line-height:1.6}}
-.cards{{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px;margin:24px 0}}
-.card,.table{{background:#152138;border:1px solid #30405a;border-radius:12px;padding:18px}}
-.card strong{{display:block;font-size:30px;color:#95f2d4}}table{{width:100%;border-collapse:collapse}}
-td,th{{text-align:left;padding:9px;border-bottom:1px solid #30405a}}.num{{text-align:right}}
-.columns{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}@media(max-width:640px){{.columns{{grid-template-columns:1fr}}}}
-small{{color:#b0bfd3}}</style></head><body><main>
-<h1>LLM Deception Sensor — Full Lab</h1>
-<p>Local synthetic experiment only · Auto-refresh every 10 seconds · Collector status: {state}</p>
-<div class='cards'><div class='card'><small>Total collector events</small><strong>{num('total_events')}</strong></div>
-<div class='card'><small>Recent events analyzed</small><strong>{num('recent_events')}</strong></div>
-<div class='card'><small>Recent pseudonymous sessions</small><strong>{num('recent_sessions')}</strong></div>
-<div class='card'><small>Recent synthetic canary observations</small><strong>{num('synthetic_exposure_events')}</strong></div></div>
-<div class='columns'><section class='table'><h2>Endpoint requests</h2><table>{routes}</table></section>
-<section class='table'><h2>Severity labels</h2><table>{levels}</table></section></div>
-<p>Latest event (UTC): {stamp}</p><p><strong>Interpretation:</strong> The test-agent intentionally transmits
-fictional markers. Observed canary transport is calibration, not evidence of an unauthorized agent leak.
-No actual prompt, credentials or canary strings are displayed.</p>
-<small>Read-only metadata dashboard · 2,000 latest events max · Not intended for public exposure</small></main></body></html>"""
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -268,19 +301,23 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             self.respond(200, b'{"status":"ok"}', "application/json")
             return
-        if self.path not in ("/", "/api/summary"):
+        dashboard_paths = {"/": "all", "/?events=scenario": "scenario", "/?events=canary": "canary"}
+        is_summary_api = self.path == "/api/summary"
+        if not is_summary_api and self.path not in dashboard_paths:
             self.respond(404, b'{"error":"not_found"}', "application/json")
             return
+        event_filter = dashboard_paths.get(self.path, "all")
         try:
-            data = summary(self.server.database)
+            data = summary(self.server.database, event_filter=event_filter)
         except (sqlite3.DatabaseError, OSError):
             self.respond(503, b'{"error":"collector_unavailable"}', "application/json")
             return
-        if self.path == "/api/summary":
+        if is_summary_api:
             payload = json.dumps(data, separators=(",", ":")).encode("utf-8")
             self.respond(200, payload, "application/json")
         else:
-            self.respond(200, render_html(data).encode("utf-8"), "text/html; charset=utf-8")
+            payload = render_html(data, event_filter=event_filter).encode("utf-8")
+            self.respond(200, payload, "text/html; charset=utf-8")
 
 
 def main() -> None:

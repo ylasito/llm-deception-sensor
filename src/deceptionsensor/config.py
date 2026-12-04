@@ -33,6 +33,7 @@ class Settings:
     proxy_client_token: str = ""
     proxy_upstream_api_key: str = ""
     proxy_max_response_bytes: int = 4194304
+    web_decoys: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -74,4 +75,5 @@ class Settings:
             proxy_client_token=token,
             proxy_upstream_api_key=os.getenv("PROXY_UPSTREAM_API_KEY", ""),
             proxy_max_response_bytes=_integer("PROXY_MAX_RESPONSE_BYTES", 4194304, 4096, 33554432),
+            web_decoys=os.getenv("WEB_DECOYS", "") == "1",
         )
