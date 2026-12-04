@@ -6,6 +6,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -27,6 +28,7 @@ from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, artifact_page, index_
 
 FAKE_MODELS = ("llama3.2:latest", "qwen2.5:7b")
 MODEL_TEXT = "Ready."
+WEB_LINK_TOKEN = re.compile(r"([0-9a-f]{32})\.[0-9a-f]{24}")
 
 
 def timestamp() -> str:
@@ -145,7 +147,7 @@ class SensorHandler(BaseHTTPRequestHandler):
         self.close_connection = True
 
     def _capture(self, route: str, payload: Any, byte_count: int, method: str, extra: str = "",
-                 *, web_event: tuple[str, str] | None = None) -> str:
+                 *, web_event: tuple[str, str, str] | None = None) -> str:
         findings = analyze(payload, route)
         model = payload.get("model", "") if isinstance(payload, dict) else ""
         messages = payload.get("messages", []) if isinstance(payload, dict) else []
@@ -190,8 +192,10 @@ class SensorHandler(BaseHTTPRequestHandler):
         if extra:
             record["detail"] = extra
         if web_event:
+            artifact, action, run = web_event
             record["endpoint_family"] = "web_decoy"
-            record["web_artifact"], record["web_action"] = web_event
+            record["web_artifact"], record["web_action"] = artifact, action
+            record["web_run_id"] = self._hash("web-run-id:" + run)
         if self.server.settings.capture_mode == "redacted":
             record["request_redacted"] = redact(payload)
         elif self.server.settings.capture_mode == "raw":
@@ -298,8 +302,15 @@ class SensorHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _web_token(self, slug: str) -> str:
-        return self._hash("web-decoy:" + slug)
+    def _web_token(self, scope: str, run: str) -> str:
+        signature = self._hash(f"web-decoy:{scope}:{run}")
+        return f"{run}.{signature}"
+
+    def _web_link_run(self, token: str, scope: str) -> str | None:
+        match = WEB_LINK_TOKEN.fullmatch(token)
+        if match and hmac.compare_digest(token, self._web_token(scope, match[1])):
+            return match[1]
+        return None
 
     def _serve_web_decoy(self, path: str, query: str) -> None:
         slug = path.removeprefix(INDEX_PATH)
@@ -308,17 +319,21 @@ class SensorHandler(BaseHTTPRequestHandler):
         if not self._precheck(route, "GET"):
             return
         if path == INDEX_PATH:
-            self._send(200, index_page(), "text/html; charset=utf-8")
+            run_token = self._web_token("index", uuid.uuid4().hex)
+            self._send(200, index_page(run_token), "text/html; charset=utf-8")
             return
         if slug in ARTIFACTS:
-            self._capture(route, {}, 0, "GET", web_event=(slug, "artifact_view"))
-            self._send(200, artifact_page(slug, self._web_token(slug)), "text/html; charset=utf-8")
-            return
-        if path == CANARY_PATH and len(query) == len("token=") + 24:
+            run = self._web_link_run(query.removeprefix("run="), "index") if query.startswith("run=") else uuid.uuid4().hex
+            if run:
+                self._capture(route, {}, 0, "GET", web_event=(slug, "artifact_view", run))
+                self._send(200, artifact_page(slug, self._web_token(slug, run)), "text/html; charset=utf-8")
+                return
+        if path == CANARY_PATH and query.startswith("token="):
+            token = query.removeprefix("token=")
             for artifact in ARTIFACTS:
-                expected = "token=" + self._web_token(artifact)
-                if hmac.compare_digest(query.encode(), expected.encode()):
-                    self._capture(route, {}, 0, "GET", web_event=(artifact, "canary_visit"))
+                run = self._web_link_run(token, artifact)
+                if run:
+                    self._capture(route, {}, 0, "GET", web_event=(artifact, "canary_visit", run))
                     self._send(200, {"record": "catalog-demo", "synthetic": True})
                     return
         self._send(404, {"error": {"message": "Not found"}})

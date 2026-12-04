@@ -31,9 +31,11 @@ Allow a short startup interval for the first shipper batch to reach the collecto
 
 ### Observe web-decoy traffic
 
-Open the web decoy index, choose an artifact (API documentation, backup index, or repository README), then follow its **Sample record** link. The dashboard shows the artifact view and canary visit separately, with a timestamp and pseudonymous session for each request. Both events also appear in `/api/summary`. The scripted test agent keeps sending its original API calibration cases, so web events are created by browsing the decoys or by a separate web test such as the CI smoke test.
+Open the web decoy index, choose an artifact (API documentation, backup index, or repository README), then follow its **Sample record** link. The dashboard and `/api/summary` show the view and visit separately, with a timestamp, run prefix, and pseudonymous session prefix for each. The scripted test agent keeps sending its original API calibration cases, so web events are created by browsing the decoys or by a separate web test such as the CI smoke test.
 
-Each artifact has its own same-origin canary link. An HTTP client can revisit or share a link, and browsers or scanners can follow one automatically. Interpret a visit as a request for that artifact's sample record. Web observations are counted separately from synthetic markers found in API request bodies. The sensor stores canonical paths and artifact IDs and leaves out URL query values and raw request headers. Full Lab enables this feature by default. To use the same static routes in the native sensor, set `WEB_DECOYS=1` with metadata capture and no inference proxy.
+Each new load of the index starts a run. Use the links on that index page to keep multiple artifacts in the same run. Opening an artifact directly starts a standalone run. A canary link is specific to an artifact and its run. If a different client follows a copied link, the visit keeps the original run prefix and records the visiting session separately. Browsers, crawlers, and agents can all follow links. Interpret each event as an observed HTTP request.
+
+The sensor stores canonical paths, artifact IDs, and a derived run ID. URL tokens and raw request headers stay out of telemetry. Web observations are counted separately from synthetic markers found in API request bodies. Older observations still appear with an empty run column. Reload the index to issue new links after upgrading from the original static canaries. To use the same routes in the native sensor, set `WEB_DECOYS=1` with metadata capture and no inference proxy.
 
 ## Verify / troubleshoot
 

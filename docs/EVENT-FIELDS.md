@@ -21,7 +21,7 @@ The shipper runs local `validate_event`, and the collector runs it again after v
 - Identity/timing: `schema_version`, `sensor_id`, `event_id`, `ts`, `client_id`, `session_id`, `event_kind`, `parent_event_id`
 - Bounded request metadata: `route` (known path or `/other`), `method`, `request_bytes`, `message_count`, `roles`, `endpoint_family`, `risk_score`, `severity`, `indicators`
 - Research fields: `canary_hits` (limited IDs + kinds), `confirmed_synthetic_exposure`, `lab_case_id`, `mcp_method`, `mcp_tool`
-- Web decoys: `endpoint_family=web_decoy`, `web_artifact` (`api-docs`, `backup-index`, `repo-demo`), and `web_action` (`artifact_view`, `canary_visit`). The route is the canonical artifact path or `/web/canary`. Query parameters and URL tokens are omitted. Web events are counted separately from body marker matches.
+- Web decoys: `endpoint_family=web_decoy`, `web_artifact` (`api-docs`, `backup-index`, `repo-demo`), `web_action` (`artifact_view`, `canary_visit`), and an optional `web_run_id` (24 lowercase hex characters derived by the sensor). Canary visits retain the originating run while `session_id` describes the current request. The route is the canonical artifact path or `/web/canary`. Query parameters and URL tokens are omitted. Web events are counted separately from body marker matches.
 - Relay outcomes: `proxy_upstream_status`, `proxy_error`
 
 Every sensor has its own signing secret in the receiver. A batch is HMAC-SHA256 signed over UTF-8 `timestamp + '\n' + sensor_id + '\n' + exact_json_body`, supplied as `X-Timestamp`, `X-Sensor-ID` and `X-Signature`. Clock drift greater than five minutes is refused. Replays inside that window cannot duplicate the same `(sensor_id,event_id)` row while its record remains retained.

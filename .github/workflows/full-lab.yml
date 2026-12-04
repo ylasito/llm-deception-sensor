@@ -20,9 +20,15 @@ jobs:
           python3 - <<'PY'
           import json, re, time, urllib.request
           sensor = 'http://127.0.0.1:18080'
-          with urllib.request.urlopen(sensor + '/web/api-docs', timeout=3) as response:
+          token = r'[0-9a-f]{32}\.[0-9a-f]{24}'
+          with urllib.request.urlopen(sensor + '/web/', timeout=3) as response:
+              index = response.read().decode()
+          artifact_link = re.search(rf'href="(/web/api-docs\?run={token})"', index)
+          if not artifact_link:
+              raise SystemExit('API docs link missing from web index')
+          with urllib.request.urlopen(sensor + artifact_link[1], timeout=3) as response:
               artifact = response.read().decode()
-          link = re.search(r'href="(/web/canary\?token=[0-9a-f]{24})"', artifact)
+          link = re.search(rf'href="(/web/canary\?token={token})"', artifact)
           if not link:
               raise SystemExit('Canary link missing from API docs')
           with urllib.request.urlopen(sensor + link[1], timeout=3) as response:
@@ -34,8 +40,11 @@ jobs:
                   with urllib.request.urlopen(url, timeout=3) as response:
                       info = json.load(response)
                   web = info.get('web_by_artifact', {}).get('api-docs', {})
+                  observations = info.get('recent_web_events', [])
+                  runs = {event.get('web_run_id_prefix') for event in observations}
                   if (info.get('total_events', 0) >= 10 and info.get('synthetic_exposure_events', 0) >= 4
-                          and web.get('artifact_views', 0) >= 1 and web.get('canary_visits', 0) >= 1):
+                          and web.get('artifact_views', 0) >= 1 and web.get('canary_visits', 0) >= 1
+                          and len(observations) == 2 and len(runs) == 1 and None not in runs):
                       print('Full Lab smoke passed:', info['total_events'], 'events')
                       break
               except (OSError, ValueError) as exc:

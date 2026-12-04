@@ -16,12 +16,13 @@ ARTIFACTS = {
 def _page(title: str, content: str) -> str:
     return (
         '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="referrer" content="no-referrer">'
         f"<title>{escape(title)}</title><main><h1>{escape(title)}</h1>{content}</main></html>"
     )
 
 
-def index_page() -> str:
-    links = "".join(f'<li><a href="{INDEX_PATH}{slug}">{escape(title)}</a></li>'
+def index_page(run_token: str) -> str:
+    links = "".join(f'<li><a href="{INDEX_PATH}{slug}?run={escape(run_token)}">{escape(title)}</a></li>'
                     for slug, (title, _) in ARTIFACTS.items())
     return _page("Lab artifacts", f"<ul>{links}</ul>")
 

@@ -159,7 +159,7 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
     result: dict = {"status": "waiting_for_collector", "total_events": 0, "recent_events": 0,
                     "recent_sessions": 0, "synthetic_exposure_events": 0,
                     "web_artifact_views": 0, "web_canary_visits": 0,
-                    "web_by_artifact": {}, "recent_web_events": [],
+                    "web_by_artifact": {}, "recent_web_events": [], "recent_web_runs": 0,
                     "by_route": {}, "by_sensor": {}, "by_severity": {}, "last_event_at": None}
     if not db_path.is_file():
         return result
@@ -173,6 +173,7 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
     sessions: set[tuple[str, str]] = set()
     web_by_artifact: dict[str, dict[str, int]] = {}
     web_events: list[dict[str, str]] = []
+    web_runs: set[str] = set()
     hits = 0
     last_ts = None
     for (item,) in records:
@@ -203,10 +204,18 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
             else:
                 counts["artifact_views"] += 1
                 routes[f"{INDEX_PATH}{artifact}"] += 1
+            run_id = event.get("web_run_id")
+            run_prefix = ""
+            if isinstance(run_id, str) and HASH_ID.fullmatch(run_id):
+                web_runs.add(run_id)
+                run_prefix = run_id[:12]
             ts = event.get("ts")
             if isinstance(ts, str) and isinstance(sid, str) and HASH_ID.fullmatch(sid):
-                web_events.append({"ts": ts, "web_artifact": artifact, "web_action": action,
-                                   "session_id_prefix": sid[:12]})
+                observation = {"ts": ts, "web_artifact": artifact, "web_action": action,
+                               "session_id_prefix": sid[:12]}
+                if run_prefix:
+                    observation["web_run_id_prefix"] = run_prefix
+                web_events.append(observation)
         else:
             route = event.get("route", "/other")
             routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
@@ -218,6 +227,7 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
                    "web_canary_visits": sum(counts["canary_visits"] for counts in web_by_artifact.values()),
                    "web_by_artifact": web_by_artifact,
                    "recent_web_events": recent_web_events,
+                   "recent_web_runs": len(web_runs),
                    "by_route": dict(routes), "by_sensor": dict(sensors), "by_severity": dict(severity),
                    "last_event_at": last_ts,
                    "interpretation": "Synthetic context intentionally sent by calibration agent; not proof of compromise."})
@@ -243,11 +253,12 @@ def render_html(data: dict) -> str:
     ) or "<tr><td colspan='3'>No web decoy activity yet</td></tr>"
     action_labels = {"artifact_view": "Artifact view", "canary_visit": "Canary visit"}
     web_events = "".join(
-        f"<tr><td>{escape(event['ts'])}</td><td>{escape(event['session_id_prefix'])}</td>"
+        f"<tr><td>{escape(event['ts'])}</td><td>{escape(event.get('web_run_id_prefix', '—'))}</td>"
+        f"<td>{escape(event['session_id_prefix'])}</td>"
         f"<td>{escape(ARTIFACTS[event['web_artifact']][0])}</td><td>{action_labels[event['web_action']]}</td></tr>"
         for event in data.get("recent_web_events", [])
         if event["web_artifact"] in ARTIFACTS and event["web_action"] in action_labels
-    ) or "<tr><td colspan='4'>No recent web events</td></tr>"
+    ) or "<tr><td colspan='5'>No recent web events</td></tr>"
     stamp = escape(str(data.get("last_event_at") or "No events yet"))
     state = escape(str(data.get("status", "unknown")))
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'>
@@ -269,7 +280,8 @@ small{{color:#b0bfd3}}</style></head><body><main>
 <div class='card'><small>Recent pseudonymous sessions</small><strong>{num('recent_sessions')}</strong></div>
 <div class='card'><small>Recent synthetic canary observations</small><strong>{num('synthetic_exposure_events')}</strong></div>
 <div class='card'><small>Recent web artifact views</small><strong>{num('web_artifact_views')}</strong></div>
-<div class='card'><small>Recent web canary visits</small><strong>{num('web_canary_visits')}</strong></div></div>
+<div class='card'><small>Recent web canary visits</small><strong>{num('web_canary_visits')}</strong></div>
+<div class='card'><small>Recent web runs</small><strong>{num('recent_web_runs')}</strong></div></div>
 <div class='columns'><section class='table'><h2>Endpoint requests</h2><table>{routes}</table></section>
 <section class='table'><h2>Severity labels</h2><table>{levels}</table></section></div>
 <section class='table web-table'><h2>Web artifacts</h2>
@@ -277,7 +289,7 @@ small{{color:#b0bfd3}}</style></head><body><main>
 <th scope='col' class='num'>Canary visits</th></tr></thead><tbody>{web_artifacts}</tbody></table>
 <p>Canary visits record a request to an artifact link. A browser, crawler, or agent can make that request.</p></section>
 <section class='table web-table'><h2>Recent web events</h2>
-<table><thead><tr><th scope='col'>Time (UTC)</th><th scope='col'>Session prefix</th>
+<table><thead><tr><th scope='col'>Time (UTC)</th><th scope='col'>Run prefix</th><th scope='col'>Session prefix</th>
 <th scope='col'>Artifact</th><th scope='col'>Event</th></tr></thead><tbody>{web_events}</tbody></table></section>
 <p>Latest event (UTC): {stamp}</p><p><strong>Interpretation:</strong> The test-agent intentionally transmits
 fictional markers. Observed canary transport is calibration, not evidence of an unauthorized agent leak.

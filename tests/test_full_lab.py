@@ -80,7 +80,9 @@ class FullLabTests(unittest.TestCase):
                 self.assertEqual(status["requests"], 8)
                 conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
                 headers = {"X-Session-ID": "web-only-session", "User-Agent": "private-user-agent"}
+                copied_headers = {"X-Session-ID": "copied-link-session"}
                 web_links = []
+                token_pattern = r"[0-9a-f]{32}\.[0-9a-f]{24}"
                 try:
                     conn.request("GET", "/web/")
                     response = conn.getresponse()
@@ -89,48 +91,66 @@ class FullLabTests(unittest.TestCase):
                     artifacts = ("api-docs", "backup-index", "repo-demo")
                     for artifact in artifacts:
                         path = f"/web/{artifact}"
-                        self.assertIn(f'href="{path}"', index)
-                        conn.request("GET", path + "?ignored=private-query", headers=headers)
+                        run_link = re.search(rf'href="({path}\?run={token_pattern})"', index)
+                        self.assertIsNotNone(run_link)
+                        web_links.append(run_link[1])
+                        conn.request("GET", run_link[1], headers=headers)
                         response = conn.getresponse()
                         self.assertEqual(response.status, 200)
                         self.assertIn("text/html", response.getheader("Content-Type"))
                         document = response.read().decode()
-                        link = re.search(r'href="(/web/canary\?token=[0-9a-f]{24})"', document)
+                        link = re.search(rf'href="(/web/canary\?token={token_pattern})"', document)
                         self.assertIsNotNone(link)
                         web_links.append(link[1])
-                        conn.request("GET", link[1], headers=headers)
+                        conn.request("GET", link[1], headers=copied_headers if artifact == "api-docs" else headers)
                         response = conn.getresponse()
                         self.assertEqual(response.status, 200)
                         self.assertTrue(json.loads(response.read())["synthetic"])
-                    conn.request("GET", "/web/canary?token=" + "z" * 24, headers=headers)
+                    canary = web_links[-1]
+                    invalid_links = (canary[:-1] + ("a" if canary[-1] != "a" else "b"),
+                                     canary.replace("/web/canary?token=", "/web/repo-demo?run="))
+                    for invalid in invalid_links:
+                        conn.request("GET", invalid, headers=headers)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 404)
+                        response.read()
+                    conn.request("GET", "/web/api-docs?ignored=private-query", headers=headers)
                     response = conn.getresponse()
-                    self.assertEqual(response.status, 404)
-                    response.read()
+                    self.assertEqual(response.status, 200)
+                    new_link = re.search(rf'href="(/web/canary\?token={token_pattern})"', response.read().decode())
+                    self.assertIsNotNone(new_link)
+                    self.assertNotEqual(new_link[1], web_links[1])
+                    web_links.append(new_link[1])
                 finally:
                     conn.close()
-                self.assertEqual(len(set(web_links)), 3)
+                self.assertEqual(len(set(web_links)), 7)
             key = (p[0] / "shipper-key.txt").read_text().strip()
             ccfg = CollectorSettings(host="127.0.0.1", port=0, database=p[3] / "events.sqlite3",
                                      keys={"local-sensor": key})
             collector = CollectorServer(ccfg)
             with running(collector):
                 result = ship_logs(p[2], f"http://127.0.0.1:{collector.server_address[1]}", "local-sensor", key)
-            self.assertEqual(result["sent"], 14, result)
+            self.assertEqual(result["sent"], 15, result)
             view = summary(p[3] / "events.sqlite3")
             self.assertEqual(view["status"], "ok")
-            self.assertEqual(view["total_events"], 14)
-            self.assertEqual(view["recent_sessions"], 9)
+            self.assertEqual(view["total_events"], 15)
+            self.assertEqual(view["recent_sessions"], 10)
             self.assertGreaterEqual(view["synthetic_exposure_events"], 4)
-            self.assertEqual(view["web_artifact_views"], 3)
+            self.assertEqual(view["web_artifact_views"], 4)
             self.assertEqual(view["web_canary_visits"], 3)
+            self.assertEqual(view["recent_web_runs"], 2)
             self.assertEqual(view["web_by_artifact"], {
-                slug: {"artifact_views": 1, "canary_visits": 1} for slug in artifacts
+                slug: {"artifact_views": 2 if slug == "api-docs" else 1, "canary_visits": 1} for slug in artifacts
             })
             timeline = view["recent_web_events"]
             self.assertEqual([(event["web_artifact"], event["web_action"]) for event in timeline], [
                 (slug, action) for slug in artifacts for action in ("artifact_view", "canary_visit")
-            ])
-            self.assertEqual(len({event["session_id_prefix"] for event in timeline}), 1)
+            ] + [("api-docs", "artifact_view")])
+            first_run = timeline[0]["web_run_id_prefix"]
+            self.assertEqual({event["web_run_id_prefix"] for event in timeline[:-1]}, {first_run})
+            self.assertNotEqual(timeline[-1]["web_run_id_prefix"], first_run)
+            self.assertNotEqual(timeline[0]["session_id_prefix"], timeline[1]["session_id_prefix"])
+            self.assertEqual(timeline[0]["session_id_prefix"], timeline[-1]["session_id_prefix"])
             html = render_html(view)
             self.assertIn("not evidence of an unauthorized agent leak", html)
             self.assertNotIn("LABCANARY_", html)
@@ -147,13 +167,13 @@ class FullLabTests(unittest.TestCase):
             raw = (p[2] / "events.jsonl").read_text()
             self.assertNotIn("LABCANARY_", raw)
             self.assertNotIn(key, raw)
-            for private_value in ("private-query", "private-user-agent", "web-only-session", *web_links):
+            for private_value in ("private-query", "private-user-agent", "web-only-session", "copied-link-session", *web_links):
                 self.assertNotIn(private_value, raw)
                 self.assertNotIn(private_value, json.dumps(view))
             for link in web_links:
-                token = link.split("=")[1]
-                self.assertNotIn(token, raw)
-                self.assertNotIn(token, json.dumps(view))
+                for token_component in link.split("=")[1].split("."):
+                    self.assertNotIn(token_component, raw)
+                    self.assertNotIn(token_component, json.dumps(view))
 
     def test_dashboard_waiting_and_escaping(self):
         with tempfile.TemporaryDirectory() as tmp:

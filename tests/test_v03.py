@@ -233,6 +233,10 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(clean["web_action"], "canary_visit")
         self.assertFalse(clean["confirmed_synthetic_exposure"])
         self.assertNotIn("request_raw", clean)
+        self.assertNotIn("web_run_id", clean)
+        clean_with_run = validate_event(dict(event, web_run_id="b" * 24), "sensor-alpha")
+        self.assertEqual(clean_with_run["web_run_id"], "b" * 24)
+        self.assertNotIn("web_run_id", validate_event(dict(event, web_run_id="raw-token"), "sensor-alpha"))
         self.assertIsNone(validate_event(dict(event, route="/web/canary?token=private"), "sensor-alpha"))
         self.assertIsNone(validate_event(dict(event, web_artifact="private"), "sensor-alpha"))
 

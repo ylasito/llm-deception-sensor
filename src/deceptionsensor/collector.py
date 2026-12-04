@@ -72,6 +72,9 @@ def validate_event(event: Any, expected_sensor: str) -> dict | None:
             "web_artifact": artifact, "web_action": action, "severity": "informational",
             "canary_hits": [], "confirmed_synthetic_exposure": False,
         })
+        web_run_id = event.get("web_run_id")
+        if isinstance(web_run_id, str) and HASH_ID.fullmatch(web_run_id):
+            out["web_run_id"] = web_run_id
         return out
     # Whitelisted routes only; unknown probes mapped to a category, not stored verbatim.
     routes = {"/", "/healthz", "/mcp", "/api/chat", "/api/generate", "/api/tags", "/api/version",
