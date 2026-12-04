@@ -22,6 +22,7 @@ from .canary import CanaryRegistry
 from .mcp import dispatch as mcp_dispatch, PROTOCOL_VERSION as MCP_PROTOCOL
 from .proxy import LocalUpstream, POST_PATHS, GET_PATHS, is_safe_mime
 from .fidelity import openai_response, ollama_response, fingerprint
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, artifact_page, index_page
 
 
 FAKE_MODELS = ("llama3.2:latest", "qwen2.5:7b")
@@ -58,6 +59,8 @@ class SensorServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, address: tuple[str, int], settings: Settings):
+        if settings.web_decoys and (settings.proxy_upstream or settings.capture_mode != "metadata"):
+            raise ValueError("Web decoys require metadata-only capture and no inference proxy")
         super().__init__(address, SensorHandler)
         self.settings = settings
         self.sink = JsonlSink(settings.log_dir, settings.rotate_bytes, settings.retention_files)
@@ -141,7 +144,8 @@ class SensorHandler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
-    def _capture(self, route: str, payload: Any, byte_count: int, method: str, extra: str = "") -> str:
+    def _capture(self, route: str, payload: Any, byte_count: int, method: str, extra: str = "",
+                 *, web_event: tuple[str, str] | None = None) -> str:
         findings = analyze(payload, route)
         model = payload.get("model", "") if isinstance(payload, dict) else ""
         messages = payload.get("messages", []) if isinstance(payload, dict) else []
@@ -185,6 +189,9 @@ class SensorHandler(BaseHTTPRequestHandler):
             record["lab_case_id"] = lab_case
         if extra:
             record["detail"] = extra
+        if web_event:
+            record["endpoint_family"] = "web_decoy"
+            record["web_artifact"], record["web_action"] = web_event
         if self.server.settings.capture_mode == "redacted":
             record["request_redacted"] = redact(payload)
         elif self.server.settings.capture_mode == "raw":
@@ -291,8 +298,37 @@ class SensorHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _web_token(self, slug: str) -> str:
+        return self._hash("web-decoy:" + slug)
+
+    def _serve_web_decoy(self, path: str, query: str) -> None:
+        slug = path.removeprefix(INDEX_PATH)
+        # Use fixed paths in telemetry, including for unsuccessful probes.
+        route = path if slug in ARTIFACTS or path == CANARY_PATH else INDEX_PATH
+        if not self._precheck(route, "GET"):
+            return
+        if path == INDEX_PATH:
+            self._send(200, index_page(), "text/html; charset=utf-8")
+            return
+        if slug in ARTIFACTS:
+            self._capture(route, {}, 0, "GET", web_event=(slug, "artifact_view"))
+            self._send(200, artifact_page(slug, self._web_token(slug)), "text/html; charset=utf-8")
+            return
+        if path == CANARY_PATH and len(query) == len("token=") + 24:
+            for artifact in ARTIFACTS:
+                expected = "token=" + self._web_token(artifact)
+                if hmac.compare_digest(query.encode(), expected.encode()):
+                    self._capture(route, {}, 0, "GET", web_event=(artifact, "canary_visit"))
+                    self._send(200, {"record": "catalog-demo", "synthetic": True})
+                    return
+        self._send(404, {"error": {"message": "Not found"}})
+
     def do_GET(self) -> None:
-        path = urlsplit(self.path).path
+        target = urlsplit(self.path)
+        path = target.path
+        if self.server.settings.web_decoys and path.startswith(INDEX_PATH):
+            self._serve_web_decoy(path, target.query)
+            return
         if not self._precheck(path, "GET"):
             return
         if self.server.settings.proxy_upstream and path in GET_PATHS:

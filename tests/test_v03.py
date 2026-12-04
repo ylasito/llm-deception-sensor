@@ -223,6 +223,19 @@ class CollectorTests(unittest.TestCase):
         event["capture_mode"] = "raw"
         self.assertIsNone(validate_event(event, "sensor-alpha"))
 
+    def test_web_canary_event_requires_canonical_metadata(self):
+        event = {"event_id": "a" * 32, "sensor_id": "sensor-alpha", "ts": "2026-11-17T00:00:00Z",
+                 "schema_version": "0.3.0", "capture_mode": "metadata", "event_kind": "request", "session_id": "a" * 24,
+                 "endpoint_family": "web_decoy", "method": "GET", "route": "/web/canary",
+                 "web_artifact": "repo-demo", "web_action": "canary_visit",
+                 "canary_hits": [{"id": "seed-memory", "kind": "memory"}], "request_raw": "private"}
+        clean = validate_event(event, "sensor-alpha")
+        self.assertEqual(clean["web_action"], "canary_visit")
+        self.assertFalse(clean["confirmed_synthetic_exposure"])
+        self.assertNotIn("request_raw", clean)
+        self.assertIsNone(validate_event(dict(event, route="/web/canary?token=private"), "sensor-alpha"))
+        self.assertIsNone(validate_event(dict(event, web_artifact="private"), "sensor-alpha"))
+
     def test_ship_ingest_replay_dedupe_and_fleet(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

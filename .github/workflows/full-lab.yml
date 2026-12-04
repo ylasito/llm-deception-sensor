@@ -14,17 +14,28 @@ jobs:
       - name: Validate Compose syntax
         run: docker compose -f compose.full-lab.yaml config --quiet
       - name: Build and start complete local lab
-        run: docker compose -f compose.full-lab.yaml up --build -d --wait --wait-timeout 150
+        run: docker compose -f compose.full-lab.yaml up --build -d
       - name: Verify synthetic telemetry reaches dashboard
         run: |
           python3 - <<'PY'
-          import json, time, urllib.request
+          import json, re, time, urllib.request
+          sensor = 'http://127.0.0.1:18080'
+          with urllib.request.urlopen(sensor + '/web/api-docs', timeout=3) as response:
+              artifact = response.read().decode()
+          link = re.search(r'href="(/web/canary\?token=[0-9a-f]{24})"', artifact)
+          if not link:
+              raise SystemExit('Canary link missing from API docs')
+          with urllib.request.urlopen(sensor + link[1], timeout=3) as response:
+              if not json.load(response).get('synthetic'):
+                  raise SystemExit('Expected a synthetic sample record')
           url = 'http://127.0.0.1:18081/api/summary'
           for attempt in range(45):
               try:
                   with urllib.request.urlopen(url, timeout=3) as response:
                       info = json.load(response)
-                  if info.get('total_events', 0) >= 8 and info.get('synthetic_exposure_events', 0) >= 4:
+                  web = info.get('web_by_artifact', {}).get('api-docs', {})
+                  if (info.get('total_events', 0) >= 10 and info.get('synthetic_exposure_events', 0) >= 4
+                          and web.get('artifact_views', 0) >= 1 and web.get('canary_visits', 0) >= 1):
                       print('Full Lab smoke passed:', info['total_events'], 'events')
                       break
               except (OSError, ValueError) as exc:

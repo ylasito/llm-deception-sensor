@@ -21,12 +21,15 @@ import time
 import uuid
 
 from .canary import CanaryRegistry
+from .collector import HASH_ID
 from .config import Settings
 from .lab import init_lab
 from .server import serve
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH
 
 LAB_USER_ID = 10001
 SENSOR_ID = "local-sensor"
+RECENT_WEB_EVENT_LIMIT = 12
 
 
 def _private_file(path: Path, content: str) -> None:
@@ -155,6 +158,8 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
     """Read a bounded, metadata-only view of collector SQLite without writes."""
     result: dict = {"status": "waiting_for_collector", "total_events": 0, "recent_events": 0,
                     "recent_sessions": 0, "synthetic_exposure_events": 0,
+                    "web_artifact_views": 0, "web_canary_visits": 0,
+                    "web_by_artifact": {}, "recent_web_events": [],
                     "by_route": {}, "by_sensor": {}, "by_severity": {}, "last_event_at": None}
     if not db_path.is_file():
         return result
@@ -166,6 +171,8 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
     sensors: Counter[str] = Counter()
     severity: Counter[str] = Counter()
     sessions: set[tuple[str, str]] = set()
+    web_by_artifact: dict[str, dict[str, int]] = {}
+    web_events: list[dict[str, str]] = []
     hits = 0
     last_ts = None
     for (item,) in records:
@@ -177,8 +184,6 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
             last_ts = event.get("ts") if isinstance(event.get("ts"), str) else None
         if event.get("event_kind") != "request":
             continue
-        route = event.get("route", "/other")
-        routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
         sensor = event.get("sensor_id", "unknown")
         sensors[sensor if sensor == SENSOR_ID else "other"] += 1
         level = event.get("severity", "informational")
@@ -186,9 +191,33 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
         sid = event.get("session_id", "")
         if isinstance(sid, str) and sid:
             sessions.add((sensor, sid))
-        hits += bool(event.get("canary_hits"))
+        if event.get("endpoint_family") == "web_decoy":
+            artifact, action = event.get("web_artifact"), event.get("web_action")
+            if (not isinstance(artifact, str) or artifact not in ARTIFACTS
+                    or action not in ("artifact_view", "canary_visit")):
+                continue
+            counts = web_by_artifact.setdefault(artifact, {"artifact_views": 0, "canary_visits": 0})
+            if action == "canary_visit":
+                counts["canary_visits"] += 1
+                routes[CANARY_PATH] += 1
+            else:
+                counts["artifact_views"] += 1
+                routes[f"{INDEX_PATH}{artifact}"] += 1
+            ts = event.get("ts")
+            if isinstance(ts, str) and isinstance(sid, str) and HASH_ID.fullmatch(sid):
+                web_events.append({"ts": ts, "web_artifact": artifact, "web_action": action,
+                                   "session_id_prefix": sid[:12]})
+        else:
+            route = event.get("route", "/other")
+            routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
+            hits += bool(event.get("canary_hits"))
+    recent_web_events = sorted(reversed(web_events), key=lambda event: event["ts"])[-RECENT_WEB_EVENT_LIMIT:]
     result.update({"status": "ok", "total_events": total, "recent_events": len(records),
                    "recent_sessions": len(sessions), "synthetic_exposure_events": hits,
+                   "web_artifact_views": sum(counts["artifact_views"] for counts in web_by_artifact.values()),
+                   "web_canary_visits": sum(counts["canary_visits"] for counts in web_by_artifact.values()),
+                   "web_by_artifact": web_by_artifact,
+                   "recent_web_events": recent_web_events,
                    "by_route": dict(routes), "by_sensor": dict(sensors), "by_severity": dict(severity),
                    "last_event_at": last_ts,
                    "interpretation": "Synthetic context intentionally sent by calibration agent; not proof of compromise."})
@@ -207,6 +236,18 @@ def render_html(data: dict) -> str:
         return str(int(data.get(key, 0)))
     routes = _list_rows(data.get("by_route", {}))
     levels = _list_rows(data.get("by_severity", {}))
+    web_artifacts = "".join(
+        f"<tr><td>{escape(ARTIFACTS[artifact][0])}</td><td class='num'>{int(counts['artifact_views'])}</td>"
+        f"<td class='num'>{int(counts['canary_visits'])}</td></tr>"
+        for artifact, counts in sorted(data.get("web_by_artifact", {}).items()) if artifact in ARTIFACTS
+    ) or "<tr><td colspan='3'>No web decoy activity yet</td></tr>"
+    action_labels = {"artifact_view": "Artifact view", "canary_visit": "Canary visit"}
+    web_events = "".join(
+        f"<tr><td>{escape(event['ts'])}</td><td>{escape(event['session_id_prefix'])}</td>"
+        f"<td>{escape(ARTIFACTS[event['web_artifact']][0])}</td><td>{action_labels[event['web_action']]}</td></tr>"
+        for event in data.get("recent_web_events", [])
+        if event["web_artifact"] in ARTIFACTS and event["web_action"] in action_labels
+    ) or "<tr><td colspan='4'>No recent web events</td></tr>"
     stamp = escape(str(data.get("last_event_at") or "No events yet"))
     state = escape(str(data.get("status", "unknown")))
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'>
@@ -218,6 +259,7 @@ main{{max-width:1060px;margin:auto}}h1{{font-size:27px}}p{{color:#b0bfd3;line-he
 .card,.table{{background:#152138;border:1px solid #30405a;border-radius:12px;padding:18px}}
 .card strong{{display:block;font-size:30px;color:#95f2d4}}table{{width:100%;border-collapse:collapse}}
 td,th{{text-align:left;padding:9px;border-bottom:1px solid #30405a}}.num{{text-align:right}}
+.web-table{{margin-top:16px;overflow-x:auto}}
 .columns{{display:grid;grid-template-columns:1fr 1fr;gap:16px}}@media(max-width:640px){{.columns{{grid-template-columns:1fr}}}}
 small{{color:#b0bfd3}}</style></head><body><main>
 <h1>LLM Deception Sensor — Full Lab</h1>
@@ -225,9 +267,18 @@ small{{color:#b0bfd3}}</style></head><body><main>
 <div class='cards'><div class='card'><small>Total collector events</small><strong>{num('total_events')}</strong></div>
 <div class='card'><small>Recent events analyzed</small><strong>{num('recent_events')}</strong></div>
 <div class='card'><small>Recent pseudonymous sessions</small><strong>{num('recent_sessions')}</strong></div>
-<div class='card'><small>Recent synthetic canary observations</small><strong>{num('synthetic_exposure_events')}</strong></div></div>
+<div class='card'><small>Recent synthetic canary observations</small><strong>{num('synthetic_exposure_events')}</strong></div>
+<div class='card'><small>Recent web artifact views</small><strong>{num('web_artifact_views')}</strong></div>
+<div class='card'><small>Recent web canary visits</small><strong>{num('web_canary_visits')}</strong></div></div>
 <div class='columns'><section class='table'><h2>Endpoint requests</h2><table>{routes}</table></section>
 <section class='table'><h2>Severity labels</h2><table>{levels}</table></section></div>
+<section class='table web-table'><h2>Web artifacts</h2>
+<table><thead><tr><th scope='col'>Artifact</th><th scope='col' class='num'>Views</th>
+<th scope='col' class='num'>Canary visits</th></tr></thead><tbody>{web_artifacts}</tbody></table>
+<p>Canary visits record a request to an artifact link. A browser, crawler, or agent can make that request.</p></section>
+<section class='table web-table'><h2>Recent web events</h2>
+<table><thead><tr><th scope='col'>Time (UTC)</th><th scope='col'>Session prefix</th>
+<th scope='col'>Artifact</th><th scope='col'>Event</th></tr></thead><tbody>{web_events}</tbody></table></section>
 <p>Latest event (UTC): {stamp}</p><p><strong>Interpretation:</strong> The test-agent intentionally transmits
 fictional markers. Observed canary transport is calibration, not evidence of an unauthorized agent leak.
 No actual prompt, credentials or canary strings are displayed.</p>

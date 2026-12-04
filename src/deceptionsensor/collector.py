@@ -20,6 +20,8 @@ import threading
 import time
 from typing import Any
 
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH
+
 SENSOR_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 HEX_ID = re.compile(r"[a-f0-9]{32}\Z")
 HASH_ID = re.compile(r"[a-f0-9]{24}\Z")
@@ -55,6 +57,22 @@ def validate_event(event: Any, expected_sensor: str) -> dict | None:
         if isinstance(val, str) and HASH_ID.fullmatch(val):
             out[k] = val
     route = event.get("route", "")
+    family = event.get("endpoint_family")
+    if family == "web_decoy":
+        artifact, action = event.get("web_artifact"), event.get("web_action")
+        if (event.get("event_kind") != "request" or event.get("method") != "GET" or "session_id" not in out
+                or not isinstance(artifact, str) or artifact not in ARTIFACTS
+                or action not in ("artifact_view", "canary_visit")):
+            return None
+        canonical_route = CANARY_PATH if action == "canary_visit" else f"{INDEX_PATH}{artifact}"
+        if route != canonical_route:
+            return None
+        out.update({
+            "route": canonical_route, "method": "GET", "endpoint_family": "web_decoy",
+            "web_artifact": artifact, "web_action": action, "severity": "informational",
+            "canary_hits": [], "confirmed_synthetic_exposure": False,
+        })
+        return out
     # Whitelisted routes only; unknown probes mapped to a category, not stored verbatim.
     routes = {"/", "/healthz", "/mcp", "/api/chat", "/api/generate", "/api/tags", "/api/version",
               "/v1/chat/completions", "/chat/completions", "/v1/responses", "/v1/models", "/models", "/v1/embeddings"}
@@ -69,7 +87,6 @@ def validate_event(event: Any, expected_sensor: str) -> dict | None:
     method = event.get("method")
     if method in ("GET", "POST"):
         out["method"] = method
-    family = event.get("endpoint_family")
     if family in ("openai", "ollama", "mcp", "other"):
         out["endpoint_family"] = family
     for k in ("mcp_method", "mcp_tool", "lab_case_id", "proxy_error"):

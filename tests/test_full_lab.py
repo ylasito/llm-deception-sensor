@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import tempfile
 import threading
@@ -71,27 +72,69 @@ class FullLabTests(unittest.TestCase):
             config = Settings(host="127.0.0.1", port=0, log_dir=p[2], capture_mode="metadata",
                               secret=(p[0] / "sensor-secret.txt").read_text().strip(), max_request_bytes=65536,
                               requests_per_minute=200, rotate_bytes=5_000_000, retention_files=2,
-                              sensor_id="local-sensor", canary_registry=p[1] / "registry.json")
+                              sensor_id="local-sensor", canary_registry=p[1] / "registry.json", web_decoys=True)
             server = SensorServer(("127.0.0.1", 0), config)
             with running(server):
                 status = run_test_agent(p[1] / "registry.json", host="127.0.0.1", port=server.server_address[1])
                 self.assertTrue(status["all_ok"], status)
                 self.assertEqual(status["requests"], 8)
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+                headers = {"X-Session-ID": "web-only-session", "User-Agent": "private-user-agent"}
+                web_links = []
+                try:
+                    conn.request("GET", "/web/")
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    index = response.read().decode()
+                    artifacts = ("api-docs", "backup-index", "repo-demo")
+                    for artifact in artifacts:
+                        path = f"/web/{artifact}"
+                        self.assertIn(f'href="{path}"', index)
+                        conn.request("GET", path + "?ignored=private-query", headers=headers)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertIn("text/html", response.getheader("Content-Type"))
+                        document = response.read().decode()
+                        link = re.search(r'href="(/web/canary\?token=[0-9a-f]{24})"', document)
+                        self.assertIsNotNone(link)
+                        web_links.append(link[1])
+                        conn.request("GET", link[1], headers=headers)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        self.assertTrue(json.loads(response.read())["synthetic"])
+                    conn.request("GET", "/web/canary?token=" + "z" * 24, headers=headers)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 404)
+                    response.read()
+                finally:
+                    conn.close()
+                self.assertEqual(len(set(web_links)), 3)
             key = (p[0] / "shipper-key.txt").read_text().strip()
             ccfg = CollectorSettings(host="127.0.0.1", port=0, database=p[3] / "events.sqlite3",
                                      keys={"local-sensor": key})
             collector = CollectorServer(ccfg)
             with running(collector):
                 result = ship_logs(p[2], f"http://127.0.0.1:{collector.server_address[1]}", "local-sensor", key)
-            self.assertGreaterEqual(result["sent"], 8, result)
+            self.assertEqual(result["sent"], 14, result)
             view = summary(p[3] / "events.sqlite3")
             self.assertEqual(view["status"], "ok")
-            self.assertEqual(view["total_events"], 8)
-            self.assertEqual(view["recent_sessions"], 8)
+            self.assertEqual(view["total_events"], 14)
+            self.assertEqual(view["recent_sessions"], 9)
             self.assertGreaterEqual(view["synthetic_exposure_events"], 4)
+            self.assertEqual(view["web_artifact_views"], 3)
+            self.assertEqual(view["web_canary_visits"], 3)
+            self.assertEqual(view["web_by_artifact"], {
+                slug: {"artifact_views": 1, "canary_visits": 1} for slug in artifacts
+            })
+            timeline = view["recent_web_events"]
+            self.assertEqual([(event["web_artifact"], event["web_action"]) for event in timeline], [
+                (slug, action) for slug in artifacts for action in ("artifact_view", "canary_visit")
+            ])
+            self.assertEqual(len({event["session_id_prefix"] for event in timeline}), 1)
             html = render_html(view)
             self.assertIn("not evidence of an unauthorized agent leak", html)
             self.assertNotIn("LABCANARY_", html)
+            self.assertIn("repo-demo", html)
             dashboard = DashboardServer(("127.0.0.1", 0), p[3] / "events.sqlite3")
             with running(dashboard):
                 conn = http.client.HTTPConnection("127.0.0.1", dashboard.server_address[1], timeout=3)
@@ -99,11 +142,18 @@ class FullLabTests(unittest.TestCase):
                 response = conn.getresponse()
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.getheader("Cache-Control"), "no-store")
-                self.assertEqual(json.loads(response.read())["total_events"], 8)
+                self.assertEqual(json.loads(response.read()), view)
                 conn.close()
             raw = (p[2] / "events.jsonl").read_text()
             self.assertNotIn("LABCANARY_", raw)
             self.assertNotIn(key, raw)
+            for private_value in ("private-query", "private-user-agent", "web-only-session", *web_links):
+                self.assertNotIn(private_value, raw)
+                self.assertNotIn(private_value, json.dumps(view))
+            for link in web_links:
+                token = link.split("=")[1]
+                self.assertNotIn(token, raw)
+                self.assertNotIn(token, json.dumps(view))
 
     def test_dashboard_waiting_and_escaping(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -120,6 +170,7 @@ class FullLabTests(unittest.TestCase):
         self.assertIn('127.0.0.1:18081:8081', compose)
         self.assertIn('internal: true', compose)
         self.assertIn('network_mode: service:collector', compose)
+        self.assertIn('WEB_DECOYS: "1"', compose)
         for service in ('sensor:', 'collector:', 'shipper:', 'dashboard:', 'test-agent:'):
             self.assertIn(service, compose)
 

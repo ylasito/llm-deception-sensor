@@ -23,10 +23,17 @@ The lab runs these five long-lived services: `sensor`, `collector`, `shipper`, `
 Open:
 
 - **Web dashboard:** <http://127.0.0.1:18081>
+- **Web decoys:** <http://127.0.0.1:18080/web/>
 - **Sensor health:** <http://127.0.0.1:18080/healthz>
 - **Dashboard JSON:** <http://127.0.0.1:18081/api/summary>
 
 Allow a short startup interval for the first shipper batch to reach the collector. Dashboard refreshes every 10 seconds.
+
+### Observe web-decoy traffic
+
+Open the web decoy index, choose an artifact (API documentation, backup index, or repository README), then follow its **Sample record** link. The dashboard shows the artifact view and canary visit separately, with a timestamp and pseudonymous session for each request. Both events also appear in `/api/summary`. The scripted test agent keeps sending its original API calibration cases, so web events are created by browsing the decoys or by a separate web test such as the CI smoke test.
+
+Each artifact has its own same-origin canary link. An HTTP client can revisit or share a link, and browsers or scanners can follow one automatically. Interpret a visit as a request for that artifact's sample record. Web observations are counted separately from synthetic markers found in API request bodies. The sensor stores canonical paths and artifact IDs and leaves out URL query values and raw request headers. Full Lab enables this feature by default. To use the same static routes in the native sensor, set `WEB_DECOYS=1` with metadata capture and no inference proxy.
 
 ## Verify / troubleshoot
 
