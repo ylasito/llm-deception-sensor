@@ -53,6 +53,48 @@ jobs:
           else:
               raise SystemExit('Full Lab telemetry not observed within smoke test window')
           PY
+      - name: Verify the complete staged decoy
+        run: |
+          python3 - <<'PY'
+          import json, re, time
+          from urllib.error import HTTPError
+          from urllib.request import urlopen
+
+          sensor = 'http://127.0.0.1:18080'
+          with urlopen(sensor + '/web/scenario', timeout=3) as response:
+              entry = response.read().decode()
+          match = re.search(r'href="(/web/scenario/client-manifest\?run=[0-9a-f]{32}\.[0-9a-f]{24})"', entry)
+          if not match:
+              raise SystemExit('Scenario manifest link missing')
+          path = match[1]
+          for expected_path, status in [('access-check', 200), ('sample', 403), ('canary', 200)]:
+              try:
+                  response = urlopen(sensor + path, timeout=3)
+              except HTTPError as error:
+                  response = error
+              with response:
+                  if response.status != status:
+                      raise SystemExit(f'Expected {status}, got {response.status}')
+                  path = json.load(response)['next']
+              prefix = '/web/canary?token=' if expected_path == 'canary' else f'/web/scenario/{expected_path}?run='
+              if not path.startswith(prefix):
+                  raise SystemExit('Unexpected next scenario route')
+          with urlopen(sensor + path, timeout=3) as response:
+              if not json.load(response)['synthetic']:
+                  raise SystemExit('Expected synthetic canary data')
+
+          for attempt in range(30):
+              with urlopen('http://127.0.0.1:18081/api/summary', timeout=3) as response:
+                  scenario = json.load(response)['web_scenario']
+              stages = ('scenario_entry', 'manifest_view', 'access_denied', 'sample_view', 'canary_visit')
+              if (scenario['stage_counts'] == dict.fromkeys(stages, 1) and scenario['completed_runs'] == 1
+                      and scenario['by_sensor']['local-sensor']['completed_runs'] == 1):
+                  print('Full Lab recorded all five scenario stages on one sensor')
+                  break
+              time.sleep(2)
+          else:
+              raise SystemExit('Scenario observations did not reach the dashboard')
+          PY
       - name: Check collector report
         run: docker compose -f compose.full-lab.yaml exec -T collector python -m deceptionsensor fleet-report --database /fleet/events.sqlite3
       - name: Inspect services if unsuccessful

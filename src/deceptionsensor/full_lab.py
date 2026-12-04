@@ -6,7 +6,7 @@ The lab bootstrap is intended for an operator-owned Docker environment only.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,15 +21,23 @@ import time
 import uuid
 
 from .canary import CanaryRegistry
-from .collector import HASH_ID
+from .collector import HASH_ID, SENSOR_PATTERN
 from .config import Settings
 from .lab import init_lab
 from .server import serve
-from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, SCENARIO_ID, SCENARIO_STAGES, SCENARIO_TITLE
 
 LAB_USER_ID = 10001
 SENSOR_ID = "local-sensor"
+RECENT_EVENT_LIMIT = 2000
 RECENT_WEB_EVENT_LIMIT = 12
+SCENARIO_STAGE_LABELS = {
+    "scenario_entry": "Scenario entry",
+    "manifest_view": "Client manifest view",
+    "access_denied": "Access denied",
+    "sample_view": "Sample view",
+    "canary_visit": "Canary visit",
+}
 
 
 def _private_file(path: Path, content: str) -> None:
@@ -154,19 +162,22 @@ def agent_loop(registry: Path, interval: int = 45) -> None:
         time.sleep(interval)
 
 
-def summary(db_path: Path, limit: int = 2000) -> dict:
+def summary(db_path: Path, limit: int = RECENT_EVENT_LIMIT) -> dict:
     """Read a bounded, metadata-only view of collector SQLite without writes."""
+    web_scenario = {"stage_counts": dict.fromkeys(SCENARIO_STAGES, 0), "completed_runs": 0, "by_sensor": {}}
     result: dict = {"status": "waiting_for_collector", "total_events": 0, "recent_events": 0,
                     "recent_sessions": 0, "synthetic_exposure_events": 0,
                     "web_artifact_views": 0, "web_canary_visits": 0,
                     "web_by_artifact": {}, "recent_web_events": [], "recent_web_runs": 0,
+                    "web_scenario": web_scenario,
                     "by_route": {}, "by_sensor": {}, "by_severity": {}, "last_event_at": None}
     if not db_path.is_file():
         return result
     uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
     with sqlite3.connect(uri, uri=True, timeout=3) as db:
         total = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        records = db.execute("SELECT payload FROM events ORDER BY row_id DESC LIMIT ?", (limit,)).fetchall()
+        records = db.execute("SELECT payload FROM events ORDER BY row_id DESC LIMIT ?",
+                             (min(max(limit, 0), RECENT_EVENT_LIMIT),)).fetchall()
     routes: Counter[str] = Counter()
     sensors: Counter[str] = Counter()
     severity: Counter[str] = Counter()
@@ -174,6 +185,7 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
     web_by_artifact: dict[str, dict[str, int]] = {}
     web_events: list[dict[str, str]] = []
     web_runs: set[str] = set()
+    scenario_runs: dict[tuple[str, str], list[tuple[str, str]]] = defaultdict(list)
     hits = 0
     last_ts = None
     for (item,) in records:
@@ -194,32 +206,56 @@ def summary(db_path: Path, limit: int = 2000) -> dict:
             sessions.add((sensor, sid))
         if event.get("endpoint_family") == "web_decoy":
             artifact, action = event.get("web_artifact"), event.get("web_action")
-            if (not isinstance(artifact, str) or artifact not in ARTIFACTS
-                    or action not in ("artifact_view", "canary_visit")):
-                continue
-            counts = web_by_artifact.setdefault(artifact, {"artifact_views": 0, "canary_visits": 0})
-            if action == "canary_visit":
-                counts["canary_visits"] += 1
-                routes[CANARY_PATH] += 1
-            else:
-                counts["artifact_views"] += 1
-                routes[f"{INDEX_PATH}{artifact}"] += 1
             run_id = event.get("web_run_id")
-            run_prefix = ""
-            if isinstance(run_id, str) and HASH_ID.fullmatch(run_id):
-                web_runs.add(run_id)
-                run_prefix = run_id[:12]
+            valid_run_id = isinstance(run_id, str) and HASH_ID.fullmatch(run_id)
             ts = event.get("ts")
+            if artifact == SCENARIO_ID:
+                if (not isinstance(action, str) or action not in SCENARIO_STAGES or not valid_run_id
+                        or not isinstance(ts, str) or not isinstance(sensor, str) or not SENSOR_PATTERN.fullmatch(sensor)):
+                    continue
+                route = SCENARIO_STAGES[action]
+                if event.get("method") != "GET" or event.get("route") != route:
+                    continue
+                web_scenario["stage_counts"][action] += 1
+                scenario_runs[sensor, run_id].append((ts, action))
+            elif isinstance(artifact, str) and artifact in ARTIFACTS and action in ("artifact_view", "canary_visit"):
+                counts = web_by_artifact.setdefault(artifact, {"artifact_views": 0, "canary_visits": 0})
+                if action == "canary_visit":
+                    counts["canary_visits"] += 1
+                    route = CANARY_PATH
+                else:
+                    counts["artifact_views"] += 1
+                    route = f"{INDEX_PATH}{artifact}"
+                if valid_run_id:
+                    web_runs.add(run_id)
+            else:
+                continue
+            routes[route] += 1
             if isinstance(ts, str) and isinstance(sid, str) and HASH_ID.fullmatch(sid):
                 observation = {"ts": ts, "web_artifact": artifact, "web_action": action,
                                "session_id_prefix": sid[:12]}
-                if run_prefix:
-                    observation["web_run_id_prefix"] = run_prefix
+                if isinstance(sensor, str) and SENSOR_PATTERN.fullmatch(sensor):
+                    observation["sensor_id"] = sensor
+                if valid_run_id:
+                    observation["web_run_id_prefix"] = run_id[:12]
                 web_events.append(observation)
         else:
             route = event.get("route", "/other")
             routes[route if route in {"/mcp", "/v1/chat/completions", "/api/chat", "/v1/responses", "/other"} else "other"] += 1
             hits += bool(event.get("canary_hits"))
+    for (sensor, _), observations in scenario_runs.items():
+        sensor_counts = web_scenario["by_sensor"].setdefault(sensor, {"runs": 0, "completed_runs": 0})
+        sensor_counts["runs"] += 1
+        stages = iter(SCENARIO_STAGES)
+        expected = next(stages)
+        # Start with insertion order so equal timestamps keep their collector row order.
+        for _, action in sorted(reversed(observations), key=lambda observation: observation[0]):
+            if action == expected:
+                expected = next(stages, None)
+                if expected is None:
+                    sensor_counts["completed_runs"] += 1
+                    web_scenario["completed_runs"] += 1
+                    break
     recent_web_events = sorted(reversed(web_events), key=lambda event: event["ts"])[-RECENT_WEB_EVENT_LIMIT:]
     result.update({"status": "ok", "total_events": total, "recent_events": len(records),
                    "recent_sessions": len(sessions), "synthetic_exposure_events": hits,
@@ -251,14 +287,29 @@ def render_html(data: dict) -> str:
         f"<td class='num'>{int(counts['canary_visits'])}</td></tr>"
         for artifact, counts in sorted(data.get("web_by_artifact", {}).items()) if artifact in ARTIFACTS
     ) or "<tr><td colspan='3'>No web decoy activity yet</td></tr>"
-    action_labels = {"artifact_view": "Artifact view", "canary_visit": "Canary visit"}
+    scenario = data.get("web_scenario", {})
+    stage_counts = scenario.get("stage_counts", {})
+    scenario_stages = "".join(
+        f"<tr><td>{escape(SCENARIO_STAGE_LABELS[action])}</td><td class='num'>{int(stage_counts.get(action, 0))}</td></tr>"
+        for action in SCENARIO_STAGES
+    )
+    scenario_sensors = "".join(
+        f"<tr><td>{escape(sensor)}</td><td class='num'>{int(counts['runs'])}</td>"
+        f"<td class='num'>{int(counts['completed_runs'])}</td></tr>"
+        for sensor, counts in sorted(scenario.get("by_sensor", {}).items())
+    ) or "<tr><td colspan='3'>No scenario runs observed yet</td></tr>"
+    artifact_labels = {artifact: title for artifact, (title, _) in ARTIFACTS.items()}
+    artifact_labels[SCENARIO_ID] = SCENARIO_TITLE
+    action_labels = {"artifact_view": "Artifact view", **SCENARIO_STAGE_LABELS}
     web_events = "".join(
-        f"<tr><td>{escape(event['ts'])}</td><td>{escape(event.get('web_run_id_prefix', '—'))}</td>"
+        f"<tr><td>{escape(event['ts'])}</td><td>{escape(event.get('sensor_id', '—'))}</td>"
+        f"<td>{escape(event.get('web_run_id_prefix', '—'))}</td>"
         f"<td>{escape(event['session_id_prefix'])}</td>"
-        f"<td>{escape(ARTIFACTS[event['web_artifact']][0])}</td><td>{action_labels[event['web_action']]}</td></tr>"
+        f"<td>{escape(artifact_labels[event['web_artifact']])}</td>"
+        f"<td>{escape(action_labels[event['web_action']])}</td></tr>"
         for event in data.get("recent_web_events", [])
-        if event["web_artifact"] in ARTIFACTS and event["web_action"] in action_labels
-    ) or "<tr><td colspan='5'>No recent web events</td></tr>"
+        if event["web_artifact"] in artifact_labels and event["web_action"] in action_labels
+    ) or "<tr><td colspan='6'>No recent web events</td></tr>"
     stamp = escape(str(data.get("last_event_at") or "No events yet"))
     state = escape(str(data.get("status", "unknown")))
     return f"""<!doctype html><html lang='en'><head><meta charset='utf-8'>
@@ -281,20 +332,29 @@ small{{color:#b0bfd3}}</style></head><body><main>
 <div class='card'><small>Recent synthetic canary observations</small><strong>{num('synthetic_exposure_events')}</strong></div>
 <div class='card'><small>Recent web artifact views</small><strong>{num('web_artifact_views')}</strong></div>
 <div class='card'><small>Recent web canary visits</small><strong>{num('web_canary_visits')}</strong></div>
-<div class='card'><small>Recent web runs</small><strong>{num('recent_web_runs')}</strong></div></div>
+<div class='card'><small>Recent web artifact runs</small><strong>{num('recent_web_runs')}</strong></div></div>
 <div class='columns'><section class='table'><h2>Endpoint requests</h2><table>{routes}</table></section>
 <section class='table'><h2>Severity labels</h2><table>{levels}</table></section></div>
 <section class='table web-table'><h2>Web artifacts</h2>
 <table><thead><tr><th scope='col'>Artifact</th><th scope='col' class='num'>Views</th>
 <th scope='col' class='num'>Canary visits</th></tr></thead><tbody>{web_artifacts}</tbody></table>
 <p>Canary visits record a request to an artifact link. A browser, crawler, or agent can make that request.</p></section>
+<section class='table web-table'><h2>{escape(SCENARIO_TITLE)}</h2>
+<p><strong>{int(scenario.get('completed_runs', 0))} completed runs</strong> in the recent event window.</p>
+<div class='columns'>
+<table><thead><tr><th scope='col'>Stage</th><th scope='col' class='num'>Requests</th></tr></thead>
+<tbody>{scenario_stages}</tbody></table>
+<table><thead><tr><th scope='col'>Sensor</th><th scope='col' class='num'>Observed runs</th>
+<th scope='col' class='num'>Completed runs</th></tr></thead><tbody>{scenario_sensors}</tbody></table>
+</div></section>
 <section class='table web-table'><h2>Recent web events</h2>
-<table><thead><tr><th scope='col'>Time (UTC)</th><th scope='col'>Run prefix</th><th scope='col'>Session prefix</th>
+<table><thead><tr><th scope='col'>Time (UTC)</th><th scope='col'>Sensor</th>
+<th scope='col'>Run prefix</th><th scope='col'>Session prefix</th>
 <th scope='col'>Artifact</th><th scope='col'>Event</th></tr></thead><tbody>{web_events}</tbody></table></section>
 <p>Latest event (UTC): {stamp}</p><p><strong>Interpretation:</strong> The test-agent intentionally transmits
 fictional markers. Observed canary transport is calibration, not evidence of an unauthorized agent leak.
 No actual prompt, credentials or canary strings are displayed.</p>
-<small>Read-only metadata dashboard · 2,000 latest events max · Not intended for public exposure</small></main></body></html>"""
+<small>Read-only metadata dashboard · {RECENT_EVENT_LIMIT:,} latest events max · Not intended for public exposure</small></main></body></html>"""
 
 
 class DashboardServer(ThreadingHTTPServer):

@@ -23,7 +23,10 @@ from .canary import CanaryRegistry
 from .mcp import dispatch as mcp_dispatch, PROTOCOL_VERSION as MCP_PROTOCOL
 from .proxy import LocalUpstream, POST_PATHS, GET_PATHS, is_safe_mime
 from .fidelity import openai_response, ollama_response, fingerprint
-from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, artifact_page, index_page
+from .web_decoy import (
+    ARTIFACTS, CANARY_PATH, INDEX_PATH, SCENARIO_ACTIONS, SCENARIO_ID, SCENARIO_NEXT,
+    SCENARIO_STAGES, artifact_page, index_page, scenario_response,
+)
 
 
 FAKE_MODELS = ("llama3.2:latest", "qwen2.5:7b")
@@ -312,10 +315,33 @@ class SensorHandler(BaseHTTPRequestHandler):
             return match[1]
         return None
 
+    def _web_entry_run(self, query: str) -> str | None:
+        if query.startswith("run="):
+            return self._web_link_run(query.removeprefix("run="), "index")
+        return uuid.uuid4().hex
+
+    def _serve_scenario_stage(self, action: str, query: str) -> bool:
+        if action == "scenario_entry":
+            run = self._web_entry_run(query)
+        else:
+            run = self._web_link_run(query.removeprefix("run="), f"scenario:{action}") if query.startswith("run=") else None
+        if not run:
+            return False
+        next_action = SCENARIO_NEXT[action]
+        if next_action == "canary_visit":
+            next_url = f"{CANARY_PATH}?token={self._web_token(SCENARIO_ID, run)}"
+        else:
+            token = self._web_token(f"scenario:{next_action}", run)
+            next_url = f"{SCENARIO_STAGES[next_action]}?run={token}"
+        self._capture(SCENARIO_STAGES[action], {}, 0, "GET", web_event=(SCENARIO_ID, action, run))
+        self._send(*scenario_response(action, next_url))
+        return True
+
     def _serve_web_decoy(self, path: str, query: str) -> None:
         slug = path.removeprefix(INDEX_PATH)
+        scenario_action = SCENARIO_ACTIONS.get(path)
         # Use fixed paths in telemetry, including for unsuccessful probes.
-        route = path if slug in ARTIFACTS or path == CANARY_PATH else INDEX_PATH
+        route = path if slug in ARTIFACTS or path == CANARY_PATH or scenario_action else INDEX_PATH
         if not self._precheck(route, "GET"):
             return
         if path == INDEX_PATH:
@@ -323,14 +349,16 @@ class SensorHandler(BaseHTTPRequestHandler):
             self._send(200, index_page(run_token), "text/html; charset=utf-8")
             return
         if slug in ARTIFACTS:
-            run = self._web_link_run(query.removeprefix("run="), "index") if query.startswith("run=") else uuid.uuid4().hex
+            run = self._web_entry_run(query)
             if run:
                 self._capture(route, {}, 0, "GET", web_event=(slug, "artifact_view", run))
                 self._send(200, artifact_page(slug, self._web_token(slug, run)), "text/html; charset=utf-8")
                 return
+        if scenario_action and self._serve_scenario_stage(scenario_action, query):
+            return
         if path == CANARY_PATH and query.startswith("token="):
             token = query.removeprefix("token=")
-            for artifact in ARTIFACTS:
+            for artifact in (*ARTIFACTS, SCENARIO_ID):
                 run = self._web_link_run(token, artifact)
                 if run:
                     self._capture(route, {}, 0, "GET", web_event=(artifact, "canary_visit", run))

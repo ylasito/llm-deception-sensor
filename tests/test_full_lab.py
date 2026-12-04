@@ -184,6 +184,45 @@ class FullLabTests(unittest.TestCase):
             self.assertNotIn("<script>", html)
             self.assertIn("&lt;script&gt;", html)
 
+    def test_staged_scenario_serves_inert_sample_and_records_one_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Settings(host="127.0.0.1", port=0, log_dir=Path(tmp), capture_mode="metadata",
+                              secret="s" * 32, max_request_bytes=65536, requests_per_minute=120,
+                              rotate_bytes=5_000_000, retention_files=2, web_decoys=True)
+            with running(SensorServer(("127.0.0.1", 0), config)) as server:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+
+                def get(path, status):
+                    conn.request("GET", path)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, status)
+                    return response.read().decode()
+
+                try:
+                    get("/web/scenario/sample", 404)
+                    entry = get("/web/scenario", 200)
+                    link = re.search(r'href="(/web/scenario/client-manifest\?run=[0-9a-f]{32}\.[0-9a-f]{24})"', entry)
+                    self.assertIsNotNone(link)
+                    get(link[1].replace("client-manifest", "sample"), 404)
+                    manifest = json.loads(get(link[1], 200))
+                    self.assertEqual(manifest["service"], "inventory-demo")
+                    access = json.loads(get(manifest["next"], 403))
+                    self.assertEqual(access["status"], "access_denied")
+                    sample = json.loads(get(access["next"], 200))
+                    self.assertEqual(sample["items"], [{"name": "sample-item", "quantity": 3}])
+                    self.assertTrue(json.loads(get(sample["next"], 200))["synthetic"])
+                finally:
+                    conn.close()
+
+            raw = (Path(tmp) / "events.jsonl").read_text()
+            events = [json.loads(line) for line in raw.splitlines()]
+            self.assertEqual([event["web_action"] for event in events],
+                             ["scenario_entry", "manifest_view", "access_denied", "sample_view", "canary_visit"])
+            self.assertEqual({event["web_artifact"] for event in events}, {"service-catalog"})
+            self.assertEqual(len({event["web_run_id"] for event in events}), 1)
+            for url in (link[1], manifest["next"], access["next"], sample["next"]):
+                self.assertNotIn(url.split("=")[1], raw)
+
     def test_compose_configuration_includes_safe_ports(self):
         compose = (Path(__file__).resolve().parents[1] / "compose.full-lab.yaml").read_text()
         self.assertIn('127.0.0.1:18080:8080', compose)

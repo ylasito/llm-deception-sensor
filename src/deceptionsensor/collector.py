@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any
 
-from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH
+from .web_decoy import ARTIFACTS, CANARY_PATH, INDEX_PATH, SCENARIO_ID, SCENARIO_STAGES
 
 SENSOR_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 HEX_ID = re.compile(r"[a-f0-9]{32}\Z")
@@ -61,10 +61,18 @@ def validate_event(event: Any, expected_sensor: str) -> dict | None:
     if family == "web_decoy":
         artifact, action = event.get("web_artifact"), event.get("web_action")
         if (event.get("event_kind") != "request" or event.get("method") != "GET" or "session_id" not in out
-                or not isinstance(artifact, str) or artifact not in ARTIFACTS
-                or action not in ("artifact_view", "canary_visit")):
+                or not isinstance(artifact, str) or not isinstance(action, str)):
             return None
-        canonical_route = CANARY_PATH if action == "canary_visit" else f"{INDEX_PATH}{artifact}"
+        web_run_id = event.get("web_run_id")
+        valid_run_id = isinstance(web_run_id, str) and HASH_ID.fullmatch(web_run_id)
+        if artifact == SCENARIO_ID:
+            canonical_route = SCENARIO_STAGES.get(action)
+            if canonical_route is None or not valid_run_id:
+                return None
+        elif artifact in ARTIFACTS and action in ("artifact_view", "canary_visit"):
+            canonical_route = CANARY_PATH if action == "canary_visit" else f"{INDEX_PATH}{artifact}"
+        else:
+            return None
         if route != canonical_route:
             return None
         out.update({
@@ -72,8 +80,7 @@ def validate_event(event: Any, expected_sensor: str) -> dict | None:
             "web_artifact": artifact, "web_action": action, "severity": "informational",
             "canary_hits": [], "confirmed_synthetic_exposure": False,
         })
-        web_run_id = event.get("web_run_id")
-        if isinstance(web_run_id, str) and HASH_ID.fullmatch(web_run_id):
+        if valid_run_id:
             out["web_run_id"] = web_run_id
         return out
     # Whitelisted routes only; unknown probes mapped to a category, not stored verbatim.

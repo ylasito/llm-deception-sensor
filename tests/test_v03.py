@@ -21,6 +21,7 @@ from deceptionsensor.agent_lab import create_agent_experiment, evaluate_agents
 from deceptionsensor.analytics import report
 from deceptionsensor.collector import CollectorSettings, CollectorServer, validate_event
 from deceptionsensor.config import Settings
+from deceptionsensor.full_lab import summary
 from deceptionsensor.proxy import LocalUpstream
 from deceptionsensor.server import SensorServer
 from deceptionsensor.shipper import collector_target, send_batch, ship_logs
@@ -274,6 +275,53 @@ class CollectorTests(unittest.TestCase):
             dash = fleet_action(folder / "fleet.sqlite3", "fleet-dashboard", folder / "fleet.html")
             self.assertTrue(Path(dash["output"]).is_file())
             self.assertIn("sensor-bravo", Path(dash["output"]).read_text())
+
+    def test_signed_web_scenario_batches_track_runs_per_sensor_in_order(self):
+        stages = (
+            ("scenario_entry", "/web/scenario"),
+            ("manifest_view", "/web/scenario/client-manifest"),
+            ("access_denied", "/web/scenario/access-check"),
+            ("sample_view", "/web/scenario/sample"),
+            ("canary_visit", "/web/canary"),
+        )
+        entry, manifest, access, sample, canary = stages
+        batches = (
+            ("sensor-alpha", KEY1, stages),
+            ("sensor-bravo", KEY2, (entry, access, manifest, sample, canary)),
+        )
+        with tempfile.TemporaryDirectory() as tmp, collector(Path(tmp)) as srv:
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            for sensor_number, (sensor_id, key, observations) in enumerate(batches):
+                events = []
+                for second, (action, route) in enumerate(observations):
+                    event_number = sensor_number * len(stages) + second
+                    events.append({
+                        "event_id": f"{event_number:032x}",
+                        "sensor_id": sensor_id,
+                        "ts": f"2026-11-17T00:00:{second:02d}Z",
+                        "schema_version": "0.3.0",
+                        "capture_mode": "metadata",
+                        "event_kind": "request",
+                        "session_id": f"{event_number:024x}",
+                        "endpoint_family": "web_decoy",
+                        "method": "GET",
+                        "route": route,
+                        "web_artifact": "service-catalog",
+                        "web_action": action,
+                        "web_run_id": "a" * 24,
+                    })
+                self.assertEqual(send_batch(url, sensor_id, key, events)["inserted"], len(events))
+
+            view = summary(Path(tmp) / "fleet.sqlite3")
+            self.assertEqual(view["recent_sessions"], 10)
+            self.assertEqual(view["synthetic_exposure_events"], 0)
+            scenario = view["web_scenario"]
+            self.assertEqual(scenario["stage_counts"], {action: 2 for action, _ in stages})
+            self.assertEqual(scenario["completed_runs"], 1)
+            self.assertEqual(scenario["by_sensor"], {
+                "sensor-alpha": {"runs": 1, "completed_runs": 1},
+                "sensor-bravo": {"runs": 1, "completed_runs": 0},
+            })
 
 
     @unittest.skipUnless(shutil.which("openssl"), "OpenSSL CLI unavailable")
