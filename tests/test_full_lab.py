@@ -12,7 +12,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from deceptionsensor.collector import CollectorSettings, CollectorServer
+from deceptionsensor.collector import CollectorSettings, CollectorServer, EventDatabase
 from deceptionsensor.config import Settings
 from deceptionsensor.full_lab import init, run_test_agent, summary, render_html, DashboardServer, serve_sensor
 from deceptionsensor.server import SensorServer
@@ -152,7 +152,7 @@ class FullLabTests(unittest.TestCase):
             self.assertNotEqual(timeline[0]["session_id_prefix"], timeline[1]["session_id_prefix"])
             self.assertEqual(timeline[0]["session_id_prefix"], timeline[-1]["session_id_prefix"])
             html = render_html(view)
-            self.assertIn("not evidence of an unauthorized agent leak", html)
+            self.assertIn("intentionally sends synthetic API markers for measurement", html)
             self.assertNotIn("LABCANARY_", html)
             self.assertIn("repo-demo", html)
             dashboard = DashboardServer(("127.0.0.1", 0), p[3] / "events.sqlite3")
@@ -183,6 +183,66 @@ class FullLabTests(unittest.TestCase):
                                 "by_route": {"<script>": 12}})
             self.assertNotIn("<script>", html)
             self.assertIn("&lt;script&gt;", html)
+
+    def test_dashboard_filters_web_events_before_the_timeline_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            database_path = Path(tmp) / "events.sqlite3"
+            sensor = "local-sensor"
+            web_requests = [
+                ("service-catalog", "scenario_entry", "/web/scenario"),
+                ("service-catalog", "canary_visit", "/web/canary"),
+                ("api-docs", "canary_visit", "/web/canary"),
+            ] + [("api-docs", "artifact_view", "/web/api-docs")] * 13
+            events = [
+                {"event_id": f"{index:032x}", "event_kind": "request", "sensor_id": sensor,
+                 "ts": "2026-11-17T00:00:00Z", "endpoint_family": "web_decoy", "method": "GET",
+                 "session_id": f"{index:02x}" * 12, "web_run_id": "a" * 24,
+                 "web_artifact": artifact, "web_action": action, "route": route}
+                for index, (artifact, action, route) in enumerate(web_requests, 1)
+            ]
+            database = EventDatabase(database_path)
+            try:
+                database.insert(sensor, events)
+            finally:
+                database.close()
+
+            unfiltered = summary(database_path)
+            self.assertEqual(len(unfiltered["recent_web_events"]), 12)
+            self.assertTrue(all(event["web_action"] == "artifact_view" for event in unfiltered["recent_web_events"]))
+            scenario_entry, scenario_canary, artifact_canary = ("01" * 6, "02" * 6, "03" * 6)
+            filters = {"scenario": [scenario_entry, scenario_canary], "canary": [scenario_canary, artifact_canary]}
+            for event_filter, prefixes in filters.items():
+                with self.subTest(event_filter=event_filter):
+                    filtered = summary(database_path, event_filter=event_filter)
+                    timeline = filtered.pop("recent_web_events")
+                    self.assertEqual([event["session_id_prefix"] for event in timeline], prefixes)
+                    self.assertEqual(filtered, {key: value for key, value in unfiltered.items() if key != "recent_web_events"})
+
+            with running(DashboardServer(("127.0.0.1", 0), database_path)) as server:
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=3)
+                try:
+                    newest = "10" * 6
+                    paths = {f"/?events={mode}": prefixes for mode, prefixes in filters.items()}
+                    paths["/"] = [newest]
+                    for path, prefixes in paths.items():
+                        with self.subTest(path=path):
+                            conn.request("GET", path)
+                            response = conn.getresponse()
+                            self.assertEqual(response.status, 200)
+                            html = response.read().decode()
+                            for prefix in (scenario_entry, scenario_canary, artifact_canary, newest):
+                                self.assertEqual(prefix in html, prefix in prefixes, prefix)
+                    conn.request("GET", "/api/summary")
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(json.loads(response.read()), unfiltered)
+                    for path in ("/api/summary?events=scenario", "/?events=canary&extra=1"):
+                        conn.request("GET", path)
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 404)
+                        response.read()
+                finally:
+                    conn.close()
 
     def test_staged_scenario_serves_inert_sample_and_records_one_run(self):
         with tempfile.TemporaryDirectory() as tmp:
